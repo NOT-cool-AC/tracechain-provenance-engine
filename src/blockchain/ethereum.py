@@ -45,10 +45,9 @@ class BlockchainRegistry:
         return self.contract.functions.isRegistered(fingerprint_bytes).call()
 
     def register_content(self, fingerprint_hex: str, source_url: str) -> str:
-        """Sends a transaction to register a new fingerprint (Costs Gas & Takes ~15s)."""
+        """Registers a fingerprint on-chain. Returns the transaction hash (0x...) or None if already registered."""
         if not fingerprint_hex.startswith("0x"):
             fingerprint_hex = "0x" + fingerprint_hex
-            
         fingerprint_bytes = self.w3.to_bytes(hexstr=fingerprint_hex)
 
         # Safety check to prevent wasting gas on duplicates
@@ -57,31 +56,32 @@ class BlockchainRegistry:
             return None
 
         print("  -> Building blockchain transaction...")
-        nonce = self.w3.eth.get_transaction_count(self.account.address)
-        
-        # Modern EIP-1559 gas fee estimation for Sepolia
-        latest_block = self.w3.eth.get_block('latest')
-        base_fee = latest_block['baseFeePerGas']
-        max_priority_fee = self.w3.to_wei(2, 'gwei')
-        
-        tx = self.contract.functions.registerContent(
-            fingerprint_bytes, 
-            source_url
-        ).build_transaction({
-            'chainId': 11155111,
-            'gas': 300000,
-            'maxFeePerGas': base_fee + max_priority_fee,
-            'maxPriorityFeePerGas': max_priority_fee,
-            'nonce': nonce,
-        })
+        base_fee = self.w3.eth.get_block("latest")["baseFeePerGas"]
+        tip = self.w3.to_wei(1, "gwei")
+        try:
+            # No fixed gas number: the node ESTIMATES it using the network's current gas rules.
+            # (Sepolia's Glamsterdam upgrade made storing new data much more expensive.)
+            tx = self.contract.functions.registerContent(fingerprint_bytes, source_url).build_transaction({
+                "from": self.account.address,
+                "chainId": self.w3.eth.chain_id,
+                "nonce": self.w3.eth.get_transaction_count(self.account.address),
+                "maxFeePerGas": 2 * base_fee + tip,
+                "maxPriorityFeePerGas": tip,
+            })
+        except Exception as e:
+            raise RuntimeError(f"Transaction would fail (nothing was sent, no ETH spent): {e}")
+        tx["gas"] = int(tx["gas"] * 1.3)  # 30% safety margin (unused gas is not charged)
 
-        print("  -> Signing and broadcasting to Sepolia... (Please wait ~15 seconds)")
-        signed_tx = self.w3.eth.account.sign_transaction(tx, private_key=Config.PRIVATE_KEY)
-        tx_hash = self.w3.eth.send_raw_transaction(signed_tx.rawTransaction)
-        
-        # Wait for the blockchain network to mine the block
-        receipt = self.w3.eth.wait_for_transaction_receipt(tx_hash)
-        return receipt.transactionHash.hex()
+        print(f"  -> Signing and broadcasting to Sepolia (gas limit {tx['gas']:,}, ~15 seconds)...")
+        signed = self.w3.eth.account.sign_transaction(tx, private_key=Config.PRIVATE_KEY)
+        raw = getattr(signed, "raw_transaction", None) or signed.rawTransaction
+        tx_hash = self.w3.eth.send_raw_transaction(raw)
+        receipt = self.w3.eth.wait_for_transaction_receipt(tx_hash, timeout=180)
+        tx_hex = self.w3.to_hex(tx_hash)
+        if receipt.status != 1:
+            raise RuntimeError(f"Registration FAILED on-chain. See https://sepolia.etherscan.io/tx/{tx_hex}")
+        return tx_hex
+
 
 if __name__ == "__main__":
     print("Testing Web3 Contract Interaction...\n")
